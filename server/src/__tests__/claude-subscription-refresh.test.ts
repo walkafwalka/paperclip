@@ -15,6 +15,7 @@ import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import * as secretModule from "../services/secrets.js";
 import { secretService } from "../services/secrets.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn() }));
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -242,8 +243,8 @@ describe("Claude subscription renewal through the managed runtime", () => {
   });
 });
 
+const binding = (account: { connectionId: string; grantId: string }) => ({ provider: "anthropic" as const, method: "subscription" as const, mode: "delegated" as const, ...account });
 describe("Claude subscription renewal waits for the runs that hold the token", () => {
-  const binding = (account: { connectionId: string; grantId: string }) => ({ provider: "anthropic" as const, method: "subscription" as const, mode: "delegated" as const, ...account });
   const holdingRun = async (grantId: string, status = "running") => {
     const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId, agentId, invocationSource: "assignment", status, contextSnapshot: { aiConnection: { grantId } } });
@@ -294,5 +295,67 @@ describe("Claude subscription renewal waits for the runs that hold the token", (
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, starting));
     expect(await service.credential(row)).toBe("renewed");
     expect((await state()).latestVersion).toBe(2);
+  });
+});
+
+describe("Claude subscription full run scope", () => {
+  const setFullScope = (enabled: boolean) => instanceSettingsService(db).updateExperimental({ enableClaudeFullRunScope: enabled });
+  afterEach(() => setFullScope(false));
+  const broadScopes = ["user:profile", "user:inference", "user:mcp_servers"];
+  const broad = (expiresAt: number) => {
+    const login = JSON.parse(document(expiresAt));
+    login.claudeAiOauth.scopes = broadScopes;
+    return JSON.stringify(login);
+  };
+  const prepare = (owner: string, account: { connectionId: string; grantId: string }, config: Record<string, unknown>) => prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: owner,
+    adapterType: "paperclip_runner", binding: binding(account), config: { provider: "acpx", acpxAgent: "claude", ...config } });
+
+  it("delivers the broad token with declared scopes and the Chrome switch while the instance setting is on", async () => {
+    await setFullScope(true);
+    const { account, owner, row, service } = await connect(broad(Date.now() + 28800_000));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network"));
+    const plain = await prepare(owner, account, { env: {} });
+    const chrome = await prepare(owner, account, { chrome: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "true" } });
+    try {
+      expect(plain.config.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: "old-access", CLAUDE_CODE_OAUTH_SCOPES: broadScopes.join(" "), ENABLE_CLAUDEAI_MCP_SERVERS: "false" });
+      expect(plain.config.env).not.toHaveProperty("CLAUDE_CODE_ENABLE_CFC");
+      expect(plain.configuredEnvironment).toEqual({ CLAUDE_CODE_OAUTH_SCOPES: broadScopes.join(" "), ENABLE_CLAUDEAI_MCP_SERVERS: "false" });
+      expect(chrome.configuredEnvironment).toEqual({ CLAUDE_CODE_OAUTH_SCOPES: broadScopes.join(" "), CLAUDE_CODE_ENABLE_CFC: "1" });
+      expect(chrome.config.env).toMatchObject({ CLAUDE_CODE_OAUTH_SCOPES: broadScopes.join(" "), CLAUDE_CODE_ENABLE_CFC: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "true" });
+      expect(JSON.stringify(chrome.config.env)).not.toContain("old-refresh");
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(JSON.parse(await service.credentialRaw(row)).claudeAiOauth.scopes).toEqual(broadScopes);
+    } finally { await plain.cleanup(); await chrome.cleanup(); }
+  });
+
+  it("keeps the inference-only delivery while the instance setting is off, and narrows a broad login once it is turned off", async () => {
+    const narrow = await connect(document(Date.now() + 28800_000));
+    const off = await prepare(narrow.owner, narrow.account, { chrome: true, env: {} });
+    try {
+      expect(off.config.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("old-access");
+      for (const key of ["CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_ENABLE_CFC", "ENABLE_CLAUDEAI_MCP_SERVERS"]) expect(off.config.env).not.toHaveProperty(key);
+      expect(off.configuredEnvironment).toEqual({});
+    } finally { await off.cleanup(); }
+    await setFullScope(true);
+    const { account, owner, row, service } = await connect(broad(Date.now() + 28800_000));
+    await setFullScope(false);
+    const exchange = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ access_token: "inference-access", refresh_token: "rotated", expires_in: 28800, scope: "user:inference" })));
+    const run = await prepare(owner, account, { chrome: true, env: {} });
+    try {
+      expect(JSON.parse(exchange.mock.calls[0]![1]!.body as string).scope).toBe("user:inference");
+      expect(run.config.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("inference-access");
+      expect(run.configuredEnvironment).toEqual({});
+      expect(JSON.parse(await service.credentialRaw(row)).claudeAiOauth.scopes).toEqual(["user:inference"]);
+    } finally { await run.cleanup(); }
+  });
+
+  it("defers an early renewal of a full-scope login while another run holds the token", async () => {
+    await setFullScope(true);
+    const { service, row, state, account } = await connect(broad(Date.now() + 3600_000));
+    const exchange = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ access_token: "renewed", refresh_token: "rotated", expires_in: 28800 })));
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, invocationSource: "assignment", status: "running", contextSnapshot: { aiConnection: { grantId: account.grantId } } });
+    expect(await service.credential(row)).toBe("old-access");
+    expect(exchange).not.toHaveBeenCalled();
+    expect((await state()).latestVersion).toBe(1);
   });
 });

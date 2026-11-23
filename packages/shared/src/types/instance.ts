@@ -168,6 +168,7 @@ export interface InstanceExperimentalSettings {
    * at the start of a task comment. Local hosts with a Google sign-in only. Default off.
    */
   enableAntigravitySwarm: boolean;
+  enableClaudeFullRunScope: boolean;
   /**
    * @deprecated Compatibility-only. Provider WebSocket ingress now follows
    * enableNativeRunner and this value has no runtime effect.
