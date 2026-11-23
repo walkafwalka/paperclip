@@ -12,6 +12,8 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { attentionService } from "../services/attention.js";
+import { canReadDecisionSource } from "../services/decision-queues.js";
 import * as secretModule from "../services/secrets.js";
 import { secretService } from "../services/secrets.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
@@ -404,5 +406,35 @@ describe("Claude subscription full run scope", () => {
     expect(await service.credential(row)).toBe("old-access");
     expect(exchange).not.toHaveBeenCalled();
     expect((await state()).latestVersion).toBe(1);
+  });
+
+  it("puts a card in the owner's inbox from seven days before the sign-in ends, urgent in the last three", async () => {
+    const day = 86400_000;
+    const ends = Date.now() + 20 * day;
+    const { account, owner } = await connect(JSON.stringify({ claudeAiOauth: { ...JSON.parse(document(Date.now() + 28800_000)).claudeAiOauth, refreshTokenExpiresAt: ends } }));
+    const card = async (now: number, userId = owner) => (await attentionService(db, { now: () => now }).list(companyId, { userId }))
+      .items.find(item => item.sourceKind === "ai_sign_in_alert" && item.subject.id === account.connectionId);
+    expect(await card(ends - 8 * day)).toBeUndefined();
+    const early = await card(ends - 5 * day);
+    expect(early).toMatchObject({
+      severity: "medium", audience: { kind: "user", userId: owner }, decisionVerbs: [{ id: "inspect", label: "Reconnect" }],
+      subject: { kind: "connection", status: "ending", href: `/CRT/apps/${account.connectionId}/permissions` },
+    });
+    expect(early!.whyNow).toContain("in 5 days");
+    const urgent = await card(ends - 2 * day);
+    expect(urgent).toMatchObject({ severity: "high" });
+    // An archived card returns when the fingerprint changes.
+    expect(urgent!.changeFingerprint).not.toBe(early!.changeFingerprint);
+    expect(await card(ends + 1000)).toMatchObject({ severity: "high", subject: { status: "ended" } });
+    expect(await card(ends - 2 * day, randomUUID())).toBeUndefined();
+    // A refused renewal marks the grant for sign-in. The card stays, as ended.
+    await db.update(connectionGrants).set({ status: "needs_reauthorization" }).where(eq(connectionGrants.id, account.grantId));
+    expect(await card(ends - 5 * day)).toMatchObject({ severity: "high", subject: { status: "ended" } });
+    expect(early!.detail).toBeNull();
+    // Shared retention, triage and queues cannot reach the card, so no other member can hide it.
+    expect(await canReadDecisionSource(db, { type: "board", userId: owner, companyIds: [companyId], isInstanceAdmin: true }, companyId, "ai_sign_in_alert", account.connectionId)).toBe(false);
+    // A shared connection has no subject user: the card goes to the person who created it.
+    await db.update(connectionGrants).set({ status: "active", kind: "organization", subjectUserId: null, createdByUserId: owner }).where(eq(connectionGrants.id, account.grantId));
+    expect(await card(ends - 5 * day)).toMatchObject({ audience: { kind: "user", userId: owner }, subject: { status: "ending" } });
   });
 });

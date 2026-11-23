@@ -256,6 +256,17 @@ process's environment, can use it for those scopes until it is renewed or
 expires. Turn the setting on only where agents are trusted with the account. The
 refresh token is not exposed, so the exposure ends with the access token.
 
+### Sign-in end
+
+A claude.ai login ends on a date fixed at sign-in; renewals do not move it. The
+server saves that date on the connection as `aiSignInEndsAt` (never the
+credential) and returns it as `signInEndsAt`. The connection page shows a notice
+with the existing Reconnect action from seven days before the end. Over the same
+seven days the connection's owner has an Inbox card (`ai_sign_in_alert`) that
+opens the connection; it turns high severity in the last three days, and an
+archived or snoozed card returns then. After the end the provider refuses renewal
+and the connection requests sign-in as above.
+
 ## Storage and API
 
 AI connections pair `connectionPurpose: ai` with `transport: runtime_auth`.
