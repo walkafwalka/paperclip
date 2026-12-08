@@ -27,9 +27,12 @@ import { runAdapterExecutionTargetProcess } from "@paperclipai/adapter-utils/exe
 import { decideGrokAuthMerge } from "@paperclipai/adapter-grok-local/server";
 import { NativeEnvironmentProbeCleanupError, sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.js";
 import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
+import { claudeAccessTokenOf, claudeRunScopesOf } from "./claude-oauth-credential.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
+import { trackIdleWork } from "./task-admission.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -223,6 +226,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
     config: Record<string, unknown>;
+    currentRunId?: string;
   },
 ) {
   const configuredEnv =
@@ -298,7 +302,7 @@ export async function prepareManagedAiRuntime(
       // against a concurrent reconnect or explicit rotation.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const before = await readFreshness();
-        const value = await service.runtimeCredential(selection);
+        const value = await service.runtimeCredential(selection, { currentRunId: input.currentRunId });
         const after = await readFreshness();
         if (before && after && before.version === after.version && before.epoch === after.epoch) {
           return { value, freshness: after };
@@ -340,6 +344,18 @@ export async function prepareManagedAiRuntime(
       );
     if (!routing && subscriptionFile && !antigravitySubscription) await writeFile(authFile, value, { mode: 0o600 });
     else if (!routing && !subscriptionFile) env[capability.envKey] = value;
+    const claudeSubscription = !routing && input.binding.provider === "anthropic" && selection.attribution.method === "subscription";
+    const configuredEnvironment: Record<string, string> = {};
+    if (claudeSubscription && (await instanceSettingsService(db).getExperimental()).enableClaudeFullRunScope) {
+      const stored = await service.credentialRaw(selection);
+      const scopes = claudeAccessTokenOf(stored) === value ? claudeRunScopesOf(stored, "full") : null;
+      if (scopes?.length) {
+        configuredEnvironment.CLAUDE_CODE_OAUTH_SCOPES = scopes.join(" ");
+        if (input.config.chrome === true) configuredEnvironment.CLAUDE_CODE_ENABLE_CFC = "1";
+        if (configuredEnv.ENABLE_CLAUDEAI_MCP_SERVERS === undefined) configuredEnvironment.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
+        Object.assign(env, configuredEnvironment);
+      }
+    }
     if (
       !routing && input.binding.provider === "openai" && harness === "codex_local" &&
       selection.attribution.method === "api_key"
@@ -556,6 +572,9 @@ export async function prepareManagedAiRuntime(
           // recovery handoff must own the refresh before deleting its home.
           removalOnly = true;
           await removeHome();
+          if (!routing && input.binding.provider === "anthropic" && selection.attribution.method === "subscription") {
+            void trackIdleWork(service.runtimeCredential(selection).then(() => undefined, () => undefined));
+          }
         } catch (error) {
           if (!durableGoogleRefresh && !removalOnly) throw error;
           // Once native retirement and encrypted fsync transfer ownership, the
@@ -602,6 +621,7 @@ export async function prepareManagedAiRuntime(
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
+      configuredEnvironment,
       home,
       cleanup: cleanupRuntime,
     };

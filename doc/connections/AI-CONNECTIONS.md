@@ -156,6 +156,106 @@ setup shows an agent-access checkbox, enabled for all company agents by default
 for connection managers. The owner can limit access to the current agent. This access applies only to
 the owner's tasks. Reconnect never expands existing access.
 
+## Claude subscription renewal
+
+Local Claude browser sign-in uses `claude auth login` in a connection-specific
+home. Paperclip stores the access token, refresh token, expiry and subscription
+metadata in the encrypted credential secret. On macOS, it reads only that home's
+namespaced Keychain item, with the credential file as fallback when the item is
+absent. It never imports the operator's ambient login. When the sign-in attempt
+completes, is cancelled, is replaced or expires, Paperclip deletes that Keychain
+item together with the home. If the item cannot be deleted, the home is kept and
+the cleanup is tried again.
+
+When a run or account probe uses a credential with less than two hours left,
+the server renews it under the existing company credential mutation lock. The
+rotated pair is saved before the access token is returned. A new broad login
+credential is first renewed with only `user:inference`. Runs never receive the
+broader login token. If the provider refuses that scope, execution waits for
+repair. Account probes can report `permission_denied` because the narrowed token
+has no `user:profile` permission, as with the previous setup-token flow. Legacy and native
+runs receive only the access token through `CLAUDE_CODE_OAUTH_TOKEN`. Renewal
+preserves the session epoch and records `ai_connection.credential_refreshed`.
+There is no background renewal scan.
+
+A temporary provider failure keeps a still-valid access token. Once the token
+expires, a temporary failure defers execution; a refused refresh requests sign-in.
+Save retries retain the successful exchange in memory and never exchange the
+same refresh token again. If all save attempts fail, the server keeps the pair
+in memory for the next credential use. Recovery first saves that pair, then
+renews it if it expired or is near expiry. A reconnect discards the pending pair.
+As with the server-side Codex quota exchange, a process
+loss after the provider exchange and before the vault commit can require sign-in.
+
+### Renewal waits for running work
+
+The provider revokes the previous access token as soon as it issues a new one,
+and a running Claude process cannot replace the token it started with. An early
+renewal therefore waits while another run of the same grant is `running`: the
+new run receives the current token, which is still valid. A run counts as a
+holder from the moment it receives the token until its status is final. That
+includes a run that restart recovery reconnects to a live runner. The server
+renews when no other run holds the token, both when a run starts and when the
+runtime of a run is cleaned up, so a busy connection is renewed after its last
+run ends. Once less than five minutes remain, renewal no longer waits; the other
+runs would lose the token at expiry either way.
+
+Existing bare-token connections and long-lived setup tokens retain their current
+format. The discarded refresh token cannot be recovered from a bare access token.
+Reconnect an affected connection once to obtain a renewable credential. An
+unexpired long-lived setup token needs no change.
+
+### Sign-in end
+
+A claude.ai login ends on a date fixed at sign-in; renewals do not move it. The
+server saves that date on the connection as `aiSignInEndsAt` (never the
+credential) and returns it as `signInEndsAt`. The connection page shows a notice
+with the existing Reconnect action from seven days before the end. The provider
+states a range of end dates and the saved date is the later one, so the notice
+says "or sooner". A viewer who cannot reconnect is told that the owner must. The
+date follows the stored credential: a credential without one clears it. After
+the end the provider refuses renewal and the connection requests sign-in as
+above.
+
+### Full run scope (opt-in)
+
+By default a Claude subscription run receives a token narrowed to
+`user:inference`, as described above. Full run scope is an instance setting,
+**Claude subscription full run scope** under Settings → Experimental
+(`enableClaudeFullRunScope`), off by default. There is no per-connection choice.
+
+Turning it on changes delivery from the next run: a login that still holds the
+scopes of its sign-in is delivered and renewed with them. A login that was
+already narrowed stays inference-only until its owner uses Reconnect, so turn
+the setting on first and then sign in or reconnect. Turning it on does not
+renew a login, so runs already in progress keep their token. Turning it off
+narrows each login at its next use, without waiting for running work: the
+provider then revokes the full-scope token, and runs that still hold it fail
+with an authentication error and can be retried. Turning it on again needs a
+Reconnect.
+
+With the setting on, a login is renewed with the scopes granted at sign-in and
+is never narrowed. Its runs still receive only the access token through
+`CLAUDE_CODE_OAUTH_TOKEN`; the refresh token never leaves the vault and no
+credential file is written to the run's home. Because Claude Code treats a token
+from the environment as inference-only, the server declares the token's scopes
+beside it in `CLAUDE_CODE_OAUTH_SCOPES`. It also sets
+`ENABLE_CLAUDEAI_MCP_SERVERS=false` unless the agent's environment sets that
+variable, so the account's own claude.ai connectors are not loaded into agents.
+
+Claude in Chrome requires a claude.ai login with `user:profile`; Claude Code
+keeps it off for API keys and inference-only tokens. With the setting on, an
+agent whose configuration sets `chrome: true` is started with
+`CLAUDE_CODE_ENABLE_CFC=1`. With the setting off `chrome` has no effect on
+Paperclip Runner.
+
+Security: with the setting on, the access token carries every scope of the
+owner's claude.ai sign-in for up to its eight-hour lifetime, and it is present in
+the environment of the agent process. An agent, or anything that can read that
+process's environment, can use it for those scopes until it is renewed or
+expires. Turn the setting on only where agents are trusted with the account. The
+refresh token is not exposed, so the exposure ends with the access token.
+
 ## Storage and API
 
 AI connections pair `connectionPurpose: ai` with `transport: runtime_auth`.

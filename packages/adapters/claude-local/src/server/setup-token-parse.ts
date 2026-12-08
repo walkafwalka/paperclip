@@ -98,6 +98,7 @@ const STATE_RE = /^[A-Za-z0-9_-]{16,256}$/;
 const OPAQUE_AUTH_QUERY_RE = /^[A-Za-z0-9_-]{24,128}$/;
 // One `scope` token. The `scope` value is one to eight space-separated tokens.
 const SCOPE_TOKEN_RE = /^[A-Za-z0-9:._-]{1,64}$/;
+export const SHORT_LINK_QUERY_RE = /^\?[A-Za-z0-9_-]{32,128}$/;
 
 // The name of an added query key. An added key is any key that is not a required
 // key. The parser accepts at most four added keys, each with a name that matches
@@ -174,10 +175,11 @@ const OSC_ANY_RE = /\x1b\][^\x1b\x07]*(?:\x1b\\|\x07)/g;
 // rejects any trailing punctuation on its own.
 const TRAILING_PUNCTUATION_RE = /[)\].,;:!]+$/;
 
-// The line that introduces the URL. The Claude login UI prints this phrase right
-// before the URL. The parser anchors the URL search on this phrase, so a URL far
-// from the login context cannot bind.
-const URL_PREAMBLE_RE = /the url below to sign in/i;
+// The line that introduces the URL. The Claude login UI prints one of these
+// phrases right before the URL: `setup-token` prints the first and `auth login`
+// prints the second. The parser anchors the URL search on this phrase, so a URL
+// far from the login context cannot bind.
+const URL_PREAMBLE_RE = /the url below to sign in|if the browser didn't open, visit:/i;
 
 // The browser-code prompt on a dedicated line. The line starts with the exact
 // prompt phrase. The line can end with the input caret `>` and masked echo `*`
