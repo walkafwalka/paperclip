@@ -191,6 +191,7 @@ let openParams: AcpxSidecarOpenParams | null = null;
 let claudeCompactionCount = 0;
 let runId: string | null = null;
 let turnId: string | null = null;
+let directMcpCallCount = 0;
 let turnStartedInProcess = false;
 /**
  * A restored session runs in a new provider process whose MCP request ids
@@ -382,6 +383,27 @@ async function dispatch(
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
         managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
+        // Calls to a direct HTTP MCP server do not pass the tool gateway, so
+        // store one notice per call with the run.
+        onDirectMcpCall: (call) => {
+          const ok = !call.error && call.httpStatus !== null && call.httpStatus < 400;
+          const details = [
+            { name: "server", value: call.server }, { name: "tool", value: call.tool },
+            { name: "argumentsSha256", value: call.argumentsSha256 },
+            { name: "httpStatus", value: String(call.httpStatus ?? "none") },
+            { name: "durationMs", value: String(call.durationMs) }, { name: "requestBytes", value: String(call.requestBytes) },
+            ...(call.error ? [{ name: "error", value: call.error }] : []),
+          ];
+          if (turnId === null) {
+            diagnostic("direct_mcp_call", details.map(({ name, value }) => `${name}=${value}`).join(" "));
+            return;
+          }
+          emit("runtime.event", {
+            type: "provider_notice", severity: ok ? "info" : "warning", category: "direct_mcp_call",
+            summary: `Direct ${call.server} tool ${call.tool} ${ok ? "returned" : "failed"}.`,
+            noticeKey: `direct-mcp-${++directMcpCallCount}`, details,
+          }, turnId);
+        },
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
