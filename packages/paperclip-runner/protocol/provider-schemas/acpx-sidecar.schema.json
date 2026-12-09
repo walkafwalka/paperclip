@@ -29,6 +29,17 @@
       },
       "additionalProperties": false
     },
+    "directHttpMcpEnvironment": {
+      "description": "Configured environment names the sidecar reads to attach one direct HTTP MCP server to a Claude session through a loopback relay. `url` and `token` are required together and `name` is optional (default `desktop`). The sidecar removes all three names, and their entries in the configured and secret key lists, from the environment before the provider is launched, so the provider receives only the relay address and a session-local credential. A sidecar without this definition passes the names through as ordinary configured values.",
+      "type": "object",
+      "required": ["url", "token", "name"],
+      "properties": {
+        "url": { "const": "DESKTOP_MCP_URL" },
+        "token": { "const": "DESKTOP_MCP_TOKEN" },
+        "name": { "const": "DESKTOP_MCP_NAME" }
+      },
+      "additionalProperties": false
+    },
     "turnDispatchJournalFile": {
       "description": "File name of the sidecar's prompt-dispatch journal in the session runtime directory. It holds turnDispatchJournalRecord lines for the latest turn only.",
       "const": "paperclip-turn-dispatch.jsonl"
