@@ -37,7 +37,7 @@ export interface DirectHttpMcpCallRecord {
   /** The target's answer; null when it never answered. */
   httpStatus: number | null;
   durationMs: number; requestBytes: number;
-  error?: "aborted" | "upstream_unreachable" | "response_interrupted";
+  error?: "aborted" | "upstream_timeout" | "upstream_unreachable" | "response_interrupted";
 }
 
 /**
@@ -82,14 +82,15 @@ export function withoutDirectHttpMcpEnvironment<T extends NodeJS.ProcessEnv | un
 export async function startDirectHttpMcpRelay(
   target: DirectHttpMcpTarget,
   onCall?: (record: DirectHttpMcpCallRecord) => void,
-  /** Called once, for the first 401 or 403 the target gives to any request. */
+  /** Called at most once: the target answered 401 or 403 before it accepted any request. */
   onRefused?: (refusal: DirectHttpMcpRefusal) => void,
 ): Promise<DirectHttpMcpRelay> {
   const secret = randomBytes(32).toString("hex");
   const expected = Buffer.from(`Bearer ${secret}`);
   const inFlight = new Set<AbortController>();
   let closing: Promise<void> | null = null;
-  let refusalReported = false;
+  // Cleared for good by the first accepted request or the first report.
+  let refusalPossible = true;
   const server: Server = createServer((request, response) => {
     void relay(request, response).catch(() => {
       if (response.headersSent) response.destroy();
@@ -148,12 +149,14 @@ export async function startDirectHttpMcpRelay(
         ...(method === "POST" ? { body } : {}),
       });
       status = upstream.status;
-      if ((status === 401 || status === 403) && !refusalReported) {
+      if (refusalPossible && (status === 401 || status === 403)) {
         // A wrong or expired token fails the provider's first request, which
-        // is not a tool call and would otherwise leave no trace.
-        refusalReported = true;
+        // is not a tool call and would otherwise leave no trace. Once the
+        // target has accepted a request, a later 401 or 403 is about that one
+        // request, and a tool call's own record already shows it.
+        refusalPossible = false;
         try { onRefused?.({ server: target.name, httpStatus: status }); } catch { /* As for a call record. */ }
-      }
+      } else if (upstream.ok) refusalPossible = false;
       const out: Record<string, string> = {};
       for (const name of FORWARDED_RESPONSE_HEADERS) {
         const value = upstream.headers.get(name);
@@ -167,8 +170,10 @@ export async function startDirectHttpMcpRelay(
     } catch (error) {
       // The caller leaving or close() shows as an abort or an early close of
       // the response; anything else is the target's failure.
-      const { name, code } = error as { name?: string; code?: string };
+      const { name, code, cause } = error as { name?: string; code?: string; cause?: { code?: string } };
       record(status, name === "AbortError" || code === "ERR_STREAM_PREMATURE_CLOSE" ? "aborted"
+        // Node's fetch waited five minutes without response headers or a further chunk.
+        : cause?.code === "UND_ERR_HEADERS_TIMEOUT" || cause?.code === "UND_ERR_BODY_TIMEOUT" ? "upstream_timeout"
         : status === null ? "upstream_unreachable" : "response_interrupted");
       throw error;
     } finally {

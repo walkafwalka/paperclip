@@ -86,6 +86,7 @@ import {
 } from "../drivers/acpx/sidecar-protocol.js";
 import { GENERATED_ACPX_SIDECAR_OPEN_PARAMS, GENERATED_ACPX_SIDECAR_PROVIDER_POLICY_FIELDS, readGeneratedAcpxBackgroundTasks, type GeneratedAcpxBackgroundTasks } from "../drivers/acpx/generated-sidecar-contract.js";
 import { safeAcpxLocations } from "./acpx-sidecar-locations.js";
+import { createDirectMcpNotices } from "./acpx-sidecar-direct-mcp.js";
 import { createCopilotToolEvidence, type CopilotToolEvidence } from "../drivers/acpx/copilot-tool-evidence.js";
 import { createCursorToolEvidence, type CursorToolEvidence } from "../drivers/acpx/cursor-tool-evidence.js";
 import {
@@ -191,9 +192,11 @@ let openParams: AcpxSidecarOpenParams | null = null;
 let claudeCompactionCount = 0;
 let runId: string | null = null;
 let turnId: string | null = null;
-let directMcpCallCount = 0;
-/** A direct HTTP MCP server refused the Runner's credential; reported in the next turn. */
-let directMcpRefusal: { server: string; httpStatus: number } | null = null;
+const directMcpNotices = createDirectMcpNotices({
+  turnId: () => turnId,
+  notice: (payload, noticeTurnId) => { emit("runtime.event", payload, noticeTurnId); },
+  diagnostic: (code, message) => diagnostic(code, message),
+});
 let turnStartedInProcess = false;
 /**
  * A restored session runs in a new provider process whose MCP request ids
@@ -385,29 +388,8 @@ async function dispatch(
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
         managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
-        // Calls to a direct HTTP MCP server do not pass the tool gateway, so
-        // store one notice per call with the run.
-        onDirectMcpCall: (call) => {
-          const ok = !call.error && call.httpStatus !== null && call.httpStatus < 400;
-          const details = [
-            { name: "server", value: call.server }, { name: "tool", value: call.tool },
-            { name: "argumentsSha256", value: call.argumentsSha256 },
-            { name: "httpStatus", value: String(call.httpStatus ?? "none") },
-            { name: "durationMs", value: String(call.durationMs) }, { name: "requestBytes", value: String(call.requestBytes) },
-            ...(call.error ? [{ name: "error", value: call.error }] : []),
-          ];
-          if (turnId === null) {
-            diagnostic("direct_mcp_call", details.map(({ name, value }) => `${name}=${value}`).join(" "));
-            return;
-          }
-          emit("runtime.event", {
-            type: "provider_notice", severity: ok ? "info" : "warning", category: "direct_mcp_call",
-            summary: `Direct ${call.server} tool ${call.tool} ${ok ? "returned" : "failed"}.`,
-            noticeKey: `direct-mcp-${++directMcpCallCount}`, details,
-          }, turnId);
-        },
-        // The provider connects before the first turn, so a refusal may have to wait for one.
-        onDirectMcpRefused: (refusal) => { directMcpRefusal = refusal; reportDirectMcpRefusal(); },
+        onDirectMcpCall: directMcpNotices.onCall,
+        onDirectMcpRefused: directMcpNotices.onRefused,
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
@@ -545,7 +527,7 @@ async function dispatch(
       toolUseAdmission?.endTurn(currentTurnId);
       throw error;
     }
-    reportDirectMcpRefusal();
+    directMcpNotices.reportRefusal();
     void pumpTurn(currentTurnId, runtimeTurn, activeHost, usageBefore, extensions.drain, activity, toolEvidence, sessionFailure);
     // Warm sessions may defer initialize until their first prompt. Publish only
     // the capabilities of that live initialized connection, never old disk state.
@@ -991,6 +973,7 @@ async function adoptProviderCycle(activeHost: AcpxRuntimeHost, cycles: AcpxProvi
   providerTurnArmed = false;
   turnId = currentTurnId;
   providerTurnId = currentTurnId;
+  directMcpNotices.reportRefusal();
   toolUseAdmission?.beginTurn(currentTurnId);
   const adopted = cycles.adopt({
     onPermissionRequest: (request, context) => waitForPermission(currentTurnId, "claude", request, context),
@@ -1880,17 +1863,6 @@ function requiredPermissionMode(
   throw new Error(
     "permissionMode must be approve-all, approve-paperclip, approve-reads, or deny-all",
   );
-}
-
-function reportDirectMcpRefusal(): void {
-  if (directMcpRefusal === null || turnId === null) return;
-  const { server, httpStatus } = directMcpRefusal;
-  directMcpRefusal = null;
-  emit("runtime.event", {
-    type: "provider_notice", severity: "warning", category: "direct_mcp_refused",
-    summary: `Direct ${server} tools are unavailable: the server refused the Runner's credential (HTTP ${httpStatus}).`,
-    details: [{ name: "server", value: server }, { name: "httpStatus", value: String(httpStatus) }],
-  }, turnId);
 }
 
 function emit(

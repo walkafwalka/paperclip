@@ -787,6 +787,11 @@ export class AcpxRuntimeHost {
           agentFiles?.assertHeld();
           await assertAcpxProfileWorkspace(options.agent, binding.workspacePath);
           if (options.candidateAdmission) assertAcpxExecutionAdmission(profile, options.candidateAdmission);
+          const stdioMcpServers = options.providerPolicy?.readOnly ? [] : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
+          // One name per server, as among the assigned stdio servers themselves.
+          if (extraHttpMcpServers.some(extra => stdioMcpServers.some(server => server.name === extra.name))) {
+            throw new Error("direct HTTP MCP binding is invalid: name");
+          }
           return dependencies.openRuntime({
             ...(options.clientCapabilities === undefined ? {} : {
               clientCapabilities: structuredClone(options.clientCapabilities),
@@ -819,7 +824,7 @@ export class AcpxRuntimeHost {
               : { assertWorkspaceHeld: () => { options.assertWorkspaceHeld?.(); agentFiles?.assertHeld(); } }),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             mcpServers: [
-              ...(options.providerPolicy?.readOnly ? [] : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root)),
+              ...stdioMcpServers,
               ...extraHttpMcpServers,
               ...(toolBridge ? [{ name: preconfigured ? `paperclip_runner_${binding.profileSessionKey.slice(-16)}` : "paperclip", url: toolBridge.url,
                 bearerToken: toolBridge.secret, runnerOwned: true }] : []),

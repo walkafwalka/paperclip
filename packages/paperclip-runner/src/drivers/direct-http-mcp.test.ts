@@ -187,6 +187,17 @@ describe("direct HTTP MCP relay", () => {
     expect(records).toMatchObject([{ tool: "click", httpStatus: status }]);
   });
 
+  it("does not report a refusal once the target has accepted a request", async () => {
+    let status = 200;
+    const target = await upstream((_request, response) => response.writeHead(status, { "content-type": "application/json" }).end("{}"));
+    const { relay, records, refusals } = await relayTo(target.url);
+    await (await call(relay, { jsonrpc: "2.0", id: 1, method: "initialize" })).text();
+    status = 403;
+    await (await call(relay, toolCall("click"))).text();
+    expect(refusals).toEqual([]);
+    expect(records).toMatchObject([{ tool: "click", httpStatus: 403 }]);
+  });
+
   it("serves only /mcp and only the methods MCP uses", async () => {
     const target = await upstream((request, response) => request.method === "GET"
       ? response.writeHead(200, { "content-type": "text/event-stream" }).end("data: {}\n\n") : response.writeHead(204).end());

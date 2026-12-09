@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,7 +21,7 @@ afterEach(async () => {
 });
 
 async function fixture(openRuntime: AcpxRuntimeHostDependencies["openRuntime"]) {
-  const root = await mkdtemp(join(tmpdir(), "paperclip-acpx-direct-mcp-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-acpx-direct-mcp-")));
   roots.push(root);
   await Promise.all([mkdir(join(root, "runtime")), mkdir(join(root, "workspace"))]);
   const command: VerifiedAcpxCommandLease = { spawn: () => { throw new Error("test command is not spawnable"); }, close: async () => undefined };
@@ -46,7 +47,7 @@ async function fixture(openRuntime: AcpxRuntimeHostDependencies["openRuntime"]) 
     retainAdmissionCleanup: cleanup => { cleanups.push(cleanup); },
     reportRetainedCleanupFailure: () => undefined,
   };
-  return { options, dependencies };
+  return { options, dependencies, root };
 }
 function runtimePort(): AcpxRuntimePort {
   return {
@@ -96,6 +97,24 @@ describe("ACPX runtime host direct HTTP MCP relay", () => {
       expect(desktop(launch)).toBeUndefined();
       expect(JSON.stringify(launch!.launchEnvironment)).not.toMatch(/DESKTOP_MCP|fixture-real-token/);
     } finally { await host.close({ reason: "direct MCP relay verified" }); }
+  });
+
+  it("refuses a name that an assigned stdio MCP server already has", async () => {
+    let launched = false;
+    const { options, dependencies, root } = await fixture(async () => { launched = true; return runtimePort(); });
+    const command = join(root, "stdio-server");
+    await writeFile(command, "#!/bin/sh\n", { mode: 0o755 });
+    const stdio = (name: string) => JSON.stringify([{ name, command, args: [], env: {}, serialResource: join(root, "serial"),
+      sha256: `sha256:${createHash("sha256").update("#!/bin/sh\n").digest("hex")}` }]);
+    const environment = { ...options.environment, PAPERCLIP_NATIVE_MCP_PROXY: command };
+    await expect(AcpxRuntimeHost.open({ ...options, environment: { ...environment, PAPERCLIP_NATIVE_MCP_STDIO: stdio("desktop") } }, dependencies))
+      .rejects.toThrow("direct HTTP MCP binding is invalid: name");
+    expect(launched).toBe(false);
+    let launch: AcpxRuntimePortOpenOptions | undefined;
+    const other = await fixture(async opened => { launch = opened; return runtimePort(); });
+    const host = await AcpxRuntimeHost.open({ ...other.options, environment: { ...environment, PAPERCLIP_NATIVE_MCP_STDIO: stdio("files") } }, other.dependencies);
+    try { expect(launch!.mcpServers.map(server => server.name)).toEqual(["files", "desktop", "paperclip"]); }
+    finally { await host.close({ reason: "direct MCP relay verified" }); }
   });
 
   it("refuses a target without a token before the provider launches", async () => {
