@@ -21,8 +21,8 @@ describe("ACPX sidecar direct HTTP MCP notices", () => {
   it("stores one notice per call with the active turn, each under its own key", () => {
     const { state, notices, diagnostics, direct } = sidecar();
     state.turnId = "turn-1";
-    direct.onCall(call());
-    direct.onCall(call({ tool: "type_text" }));
+    direct.onCallStart()(call());
+    direct.onCallStart()(call({ tool: "type_text" }));
     expect(notices).toEqual([
       { turnId: "turn-1", payload: {
         type: "provider_notice", severity: "info", category: "direct_mcp_call", noticeKey: "direct-mcp-1",
@@ -44,7 +44,7 @@ describe("ACPX sidecar direct HTTP MCP notices", () => {
   ])("warns about %s", (_label, change, summary, httpStatus) => {
     const { state, notices, direct } = sidecar();
     state.turnId = "turn-1";
-    direct.onCall(call(change));
+    direct.onCallStart()(call(change));
     expect(notices).toHaveLength(1);
     expect(notices[0]!.payload).toMatchObject({ severity: "warning", summary });
     expect(notices[0]!.payload.details).toContainEqual({ name: "httpStatus", value: httpStatus });
@@ -52,11 +52,25 @@ describe("ACPX sidecar direct HTTP MCP notices", () => {
     if (error) expect(notices[0]!.payload.details).toContainEqual({ name: "error", value: error });
   });
 
-  it("writes a diagnostic line for a call that ends outside a turn", () => {
-    const { notices, diagnostics, direct } = sidecar();
-    direct.onCall(call());
+  const line = (turn: string) => `server=desktop tool=click argumentsSha256=${"a".repeat(64)} httpStatus=200 durationMs=12 requestBytes=80 turn=${turn}`;
+
+  it("writes a diagnostic line for a call made outside a turn", () => {
+    const { state, notices, diagnostics, direct } = sidecar();
+    const finish = direct.onCallStart();
+    state.turnId = "turn-1";
+    finish(call());
     expect(notices).toEqual([]);
-    expect(diagnostics).toEqual([["direct_mcp_call", `server=desktop tool=click argumentsSha256=${"a".repeat(64)} httpStatus=200 durationMs=12 requestBytes=80`]]);
+    expect(diagnostics).toEqual([["direct_mcp_call", line("none")]]);
+  });
+
+  it.each([["the next turn", "turn-2"], ["no turn", null]])("keeps a call with the turn that made it when it ends in %s", (_label, later) => {
+    const { state, notices, diagnostics, direct } = sidecar();
+    state.turnId = "turn-1";
+    const finish = direct.onCallStart();
+    state.turnId = later;
+    finish(call());
+    expect(notices).toEqual([]);
+    expect(diagnostics).toEqual([["direct_mcp_call", line("turn-1")]]);
   });
 
   it("holds a refusal from before the first turn and reports it once in that turn", () => {
@@ -64,15 +78,14 @@ describe("ACPX sidecar direct HTTP MCP notices", () => {
     direct.onRefused({ server: "desktop", httpStatus: 401 });
     direct.reportRefusal();
     expect(notices).toEqual([]);
-    // If no turn follows, this line is the only trace.
     expect(diagnostics).toEqual([["direct_mcp_refused", "server=desktop httpStatus=401"]]);
     state.turnId = "turn-1";
     direct.reportRefusal();
     direct.reportRefusal();
     expect(notices).toEqual([{ turnId: "turn-1", payload: {
-      type: "provider_notice", severity: "warning", category: "direct_mcp_refused",
-      summary: "Direct desktop server answered HTTP 401 before accepting any request; its tools are probably unavailable. Check the configured token.",
-      details: [{ name: "server", value: "desktop" }, { name: "httpStatus", value: "401" }],
+      type: "provider_notice", severity: "warning", category: "mcp_server_startup_failed",
+      summary: "desktop MCP server failed to start: the server refused the configured credential (HTTP 401)",
+      details: [{ name: "server", value: "desktop" }, { name: "reason", value: "the server refused the configured credential (HTTP 401)" }],
     } }]);
   });
 
@@ -80,7 +93,7 @@ describe("ACPX sidecar direct HTTP MCP notices", () => {
     const { state, notices, diagnostics, direct } = sidecar();
     state.turnId = "turn-2";
     direct.onRefused({ server: "desktop", httpStatus: 403 });
-    expect(notices.map(({ turnId, payload }) => [turnId, payload.category])).toEqual([["turn-2", "direct_mcp_refused"]]);
+    expect(notices.map(({ turnId, payload }) => [turnId, payload.category])).toEqual([["turn-2", "mcp_server_startup_failed"]]);
     expect(diagnostics).toEqual([]);
   });
 });

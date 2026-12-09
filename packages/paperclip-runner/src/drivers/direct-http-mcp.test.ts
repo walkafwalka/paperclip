@@ -28,10 +28,11 @@ async function upstream(handler: (request: IncomingMessage, response: ServerResp
 async function relayTo(url: string) {
   const records: DirectHttpMcpCallRecord[] = [];
   const refusals: DirectHttpMcpRefusal[] = [];
+  const starts = { count: 0 };
   const relay = await startDirectHttpMcpRelay({ name: "desktop", url, bearerToken: REAL_TOKEN },
-    record => { records.push(record); }, refusal => { refusals.push(refusal); });
+    () => { starts.count += 1; return record => { records.push(record); }; }, refusal => { refusals.push(refusal); });
   closers.push(() => relay.close());
-  return { relay, records, refusals };
+  return { relay, records, refusals, starts };
 }
 function call(relay: DirectHttpMcpRelay, message: unknown, init: RequestInit = {}) {
   return fetch(relay.binding.url, {
@@ -87,7 +88,6 @@ describe("direct HTTP MCP environment", () => {
     expect(JSON.stringify(environment)).toBe(before);
     expect(JSON.stringify(stripped)).not.toMatch(/DESKTOP_MCP|fixture-real-token|3211/);
     expect(stripped.PATH).toBe("/usr/bin");
-    // The stripped copy still passes the checks every later reader applies.
     expect(configuredEnvironment(stripped)).toEqual({
       OTHER: "kept", OTHER_SECRET: "also-kept",
       [CONFIGURED_ENVIRONMENT_KEYS]: '["OTHER","OTHER_SECRET"]', [SECRET_ENVIRONMENT_KEYS]: '["OTHER_SECRET"]',
@@ -251,6 +251,25 @@ describe("direct HTTP MCP relay", () => {
     expect(records).toMatchObject([{ httpStatus: null, error: "upstream_unreachable" }]);
   });
 
+  it("opens a call's record when the request arrives, before a stream that outlives its answer ends", async () => {
+    let end!: () => void;
+    const target = await upstream((_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" }).write('data: {"jsonrpc":"2.0","id":1,"result":{}}\n\n');
+      end = () => response.end();
+    });
+    const { relay, records, starts } = await relayTo(target.url);
+    await (await call(relay, { jsonrpc: "2.0", id: 1, method: "tools/list" })).body!.getReader().read();
+    end();
+    expect(starts.count).toBe(0);
+    const response = await call(relay, toolCall("click"));
+    expect(new TextDecoder().decode((await response.body!.getReader().read()).value)).toContain('"result"');
+    expect(starts.count).toBe(1);
+    expect(records).toEqual([]);
+    end();
+    await expect.poll(() => records).toMatchObject([{ tool: "click", httpStatus: 200 }]);
+    expect(starts.count).toBe(1);
+  });
+
   it("records an answer that breaks off as interrupted", async () => {
     const target = await upstream((_request, response) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
@@ -295,8 +314,12 @@ describe("direct HTTP MCP relay", () => {
 
   it("keeps relaying when the record callback throws", async () => {
     const target = await upstream((_request, response) => json(response, { ok: true }));
-    const relay = await startDirectHttpMcpRelay({ name: "desktop", url: target.url, bearerToken: REAL_TOKEN }, () => { throw new Error("log failed"); }, () => { throw new Error("log failed"); });
+    let starts = 0;
+    const relay = await startDirectHttpMcpRelay({ name: "desktop", url: target.url, bearerToken: REAL_TOKEN },
+      () => { if (++starts > 1) throw new Error("log failed"); return () => { throw new Error("log failed"); }; }, () => { throw new Error("log failed"); });
     closers.push(() => relay.close());
     expect(await (await call(relay, toolCall("click"))).json()).toEqual({ ok: true });
+    expect(await (await call(relay, toolCall("click"))).json()).toEqual({ ok: true });
+    expect(starts).toBe(2);
   });
 });

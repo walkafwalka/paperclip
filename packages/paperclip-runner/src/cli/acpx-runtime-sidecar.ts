@@ -388,7 +388,7 @@ async function dispatch(
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
         managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
-        onDirectMcpCall: directMcpNotices.onCall,
+        onDirectMcpCallStart: directMcpNotices.onCallStart,
         onDirectMcpRefused: directMcpNotices.onRefused,
         assignedMcpTransport: "prp",
         semanticTools: {
