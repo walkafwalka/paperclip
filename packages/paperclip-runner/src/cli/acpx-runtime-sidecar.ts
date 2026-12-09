@@ -192,6 +192,8 @@ let claudeCompactionCount = 0;
 let runId: string | null = null;
 let turnId: string | null = null;
 let directMcpCallCount = 0;
+/** A direct HTTP MCP server refused the Runner's credential; reported in the next turn. */
+let directMcpRefusal: { server: string; httpStatus: number } | null = null;
 let turnStartedInProcess = false;
 /**
  * A restored session runs in a new provider process whose MCP request ids
@@ -404,6 +406,8 @@ async function dispatch(
             noticeKey: `direct-mcp-${++directMcpCallCount}`, details,
           }, turnId);
         },
+        // The provider connects before the first turn, so a refusal may have to wait for one.
+        onDirectMcpRefused: (refusal) => { directMcpRefusal = refusal; reportDirectMcpRefusal(); },
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
@@ -541,6 +545,7 @@ async function dispatch(
       toolUseAdmission?.endTurn(currentTurnId);
       throw error;
     }
+    reportDirectMcpRefusal();
     void pumpTurn(currentTurnId, runtimeTurn, activeHost, usageBefore, extensions.drain, activity, toolEvidence, sessionFailure);
     // Warm sessions may defer initialize until their first prompt. Publish only
     // the capabilities of that live initialized connection, never old disk state.
@@ -1875,6 +1880,17 @@ function requiredPermissionMode(
   throw new Error(
     "permissionMode must be approve-all, approve-paperclip, approve-reads, or deny-all",
   );
+}
+
+function reportDirectMcpRefusal(): void {
+  if (directMcpRefusal === null || turnId === null) return;
+  const { server, httpStatus } = directMcpRefusal;
+  directMcpRefusal = null;
+  emit("runtime.event", {
+    type: "provider_notice", severity: "warning", category: "direct_mcp_refused",
+    summary: `Direct ${server} tools are unavailable: the server refused the Runner's credential (HTTP ${httpStatus}).`,
+    details: [{ name: "server", value: server }, { name: "httpStatus", value: String(httpStatus) }],
+  }, turnId);
 }
 
 function emit(

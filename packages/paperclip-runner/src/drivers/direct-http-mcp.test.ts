@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { configuredEnvironment, configuredEnvironmentProjection, configuredSecretEnvironment, CONFIGURED_ENVIRONMENT_KEYS, SECRET_ENVIRONMENT_KEYS } from "../configured-environment.js";
 import {
   directHttpMcpTarget, startDirectHttpMcpRelay, withoutDirectHttpMcpEnvironment,
-  type DirectHttpMcpCallRecord, type DirectHttpMcpRelay,
+  type DirectHttpMcpCallRecord, type DirectHttpMcpRefusal, type DirectHttpMcpRelay,
 } from "./direct-http-mcp.js";
 
 const REAL_TOKEN = "fixture-real-token";
@@ -27,9 +27,11 @@ async function upstream(handler: (request: IncomingMessage, response: ServerResp
 }
 async function relayTo(url: string) {
   const records: DirectHttpMcpCallRecord[] = [];
-  const relay = await startDirectHttpMcpRelay({ name: "desktop", url, bearerToken: REAL_TOKEN }, record => { records.push(record); });
+  const refusals: DirectHttpMcpRefusal[] = [];
+  const relay = await startDirectHttpMcpRelay({ name: "desktop", url, bearerToken: REAL_TOKEN },
+    record => { records.push(record); }, refusal => { refusals.push(refusal); });
   closers.push(() => relay.close());
-  return { relay, records };
+  return { relay, records, refusals };
 }
 function call(relay: DirectHttpMcpRelay, message: unknown, init: RequestInit = {}) {
   return fetch(relay.binding.url, {
@@ -162,13 +164,27 @@ describe("direct HTTP MCP relay", () => {
   });
 
   it("passes the target's own failure status through and records it", async () => {
-    const target = await upstream((_request, response) => response.writeHead(401, { "content-type": "application/json" }).end('{"error":"bad token"}'));
-    const { relay, records } = await relayTo(target.url);
+    const target = await upstream((_request, response) => response.writeHead(500, { "content-type": "application/json" }).end('{"error":"broken"}'));
+    const { relay, records, refusals } = await relayTo(target.url);
     const response = await call(relay, toolCall("click"));
-    expect(response.status).toBe(401);
+    expect(response.status).toBe(500);
     await response.text();
-    expect(records).toMatchObject([{ tool: "click", httpStatus: 401 }]);
+    expect(records).toMatchObject([{ tool: "click", httpStatus: 500 }]);
     expect(records[0]!.error).toBeUndefined();
+    expect(refusals).toEqual([]);
+  });
+
+  it.each([401, 403])("reports once that the target refused the real token (%s)", async status => {
+    const target = await upstream((_request, response) => response.writeHead(status, { "content-type": "application/json" }).end('{"error":"bad token"}'));
+    const { relay, records, refusals } = await relayTo(target.url);
+    const first = await call(relay, { jsonrpc: "2.0", id: 1, method: "initialize" });
+    expect(first.status).toBe(status);
+    await first.text();
+    expect(refusals).toEqual([{ server: "desktop", httpStatus: status }]);
+    expect(records).toEqual([]);
+    await (await call(relay, toolCall("click"))).text();
+    expect(refusals).toHaveLength(1);
+    expect(records).toMatchObject([{ tool: "click", httpStatus: status }]);
   });
 
   it("serves only /mcp and only the methods MCP uses", async () => {
@@ -268,7 +284,7 @@ describe("direct HTTP MCP relay", () => {
 
   it("keeps relaying when the record callback throws", async () => {
     const target = await upstream((_request, response) => json(response, { ok: true }));
-    const relay = await startDirectHttpMcpRelay({ name: "desktop", url: target.url, bearerToken: REAL_TOKEN }, () => { throw new Error("log failed"); });
+    const relay = await startDirectHttpMcpRelay({ name: "desktop", url: target.url, bearerToken: REAL_TOKEN }, () => { throw new Error("log failed"); }, () => { throw new Error("log failed"); });
     closers.push(() => relay.close());
     expect(await (await call(relay, toolCall("click"))).json()).toEqual({ ok: true });
   });

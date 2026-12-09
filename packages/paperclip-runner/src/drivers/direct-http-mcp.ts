@@ -26,6 +26,8 @@ const FORWARDED_METHODS = ["POST", "GET", "DELETE"];
 const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "mcp-session-id", "cache-control"];
 
+/** The target refused the Runner's own credential, so the provider has no tools from it. */
+export interface DirectHttpMcpRefusal { server: string; httpStatus: number }
 export interface DirectHttpMcpTarget { name: string; url: string; bearerToken: string }
 export interface DirectHttpMcpBinding { name: string; url: string; bearerToken: string; runnerOwned: false }
 export interface DirectHttpMcpRelay { binding: DirectHttpMcpBinding; close(): Promise<void> }
@@ -80,11 +82,14 @@ export function withoutDirectHttpMcpEnvironment<T extends NodeJS.ProcessEnv | un
 export async function startDirectHttpMcpRelay(
   target: DirectHttpMcpTarget,
   onCall?: (record: DirectHttpMcpCallRecord) => void,
+  /** Called once, for the first 401 or 403 the target gives to any request. */
+  onRefused?: (refusal: DirectHttpMcpRefusal) => void,
 ): Promise<DirectHttpMcpRelay> {
   const secret = randomBytes(32).toString("hex");
   const expected = Buffer.from(`Bearer ${secret}`);
   const inFlight = new Set<AbortController>();
   let closing: Promise<void> | null = null;
+  let refusalReported = false;
   const server: Server = createServer((request, response) => {
     void relay(request, response).catch(() => {
       if (response.headersSent) response.destroy();
@@ -143,6 +148,12 @@ export async function startDirectHttpMcpRelay(
         ...(method === "POST" ? { body } : {}),
       });
       status = upstream.status;
+      if ((status === 401 || status === 403) && !refusalReported) {
+        // A wrong or expired token fails the provider's first request, which
+        // is not a tool call and would otherwise leave no trace.
+        refusalReported = true;
+        try { onRefused?.({ server: target.name, httpStatus: status }); } catch { /* As for a call record. */ }
+      }
       const out: Record<string, string> = {};
       for (const name of FORWARDED_RESPONSE_HEADERS) {
         const value = upstream.headers.get(name);

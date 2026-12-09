@@ -25,7 +25,7 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
-import { directHttpMcpTarget, startDirectHttpMcpRelay, withoutDirectHttpMcpEnvironment, type DirectHttpMcpCallRecord, type DirectHttpMcpRelay } from "../direct-http-mcp.js";
+import { directHttpMcpTarget, startDirectHttpMcpRelay, withoutDirectHttpMcpEnvironment, type DirectHttpMcpCallRecord, type DirectHttpMcpRefusal, type DirectHttpMcpRelay } from "../direct-http-mcp.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -312,6 +312,8 @@ export interface OpenAcpxRuntimeHostOptions {
   managedCredentialSourcePath?: string;
   /** One record per tool call relayed to the direct HTTP MCP server. */
   onDirectMcpCall?: (record: DirectHttpMcpCallRecord) => void;
+  /** Called once when the direct HTTP MCP server refuses the Runner's credential. */
+  onDirectMcpRefused?: (refusal: DirectHttpMcpRefusal) => void;
   expectedIdentity?: AcpxExpectedSessionIdentity;
   /** Revalidate a pinned recovery workspace through provider admission. */
   assertWorkspaceHeld?: () => void;
@@ -767,7 +769,7 @@ export class AcpxRuntimeHost {
         // relay only once the bridge exists and close the two together. The
         // bridge is frozen, so wrap it instead of changing it.
         const bridge: RunnerToolBridge = toolBridge;
-        const relay = directHttpMcpRelay = await startDirectHttpMcpRelay(directHttpMcp, options.onDirectMcpCall);
+        const relay = directHttpMcpRelay = await startDirectHttpMcpRelay(directHttpMcp, options.onDirectMcpCall, options.onDirectMcpRefused);
         toolBridge = Object.freeze(Object.create(bridge, {
           close: { value: async () => { await relay.close().catch(() => undefined); return bridge.close(); } },
         }) as RunnerToolBridge);
