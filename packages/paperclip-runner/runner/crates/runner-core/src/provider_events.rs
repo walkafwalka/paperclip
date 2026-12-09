@@ -1646,7 +1646,7 @@ pub fn normalize_acpx_runtime_event(
                 string(payload.get("severity")),
                 string(payload.get("category")),
                 string(payload.get("summary")),
-                false,
+                string(payload.get("category")) == "mcp_server_startup_failed",
             );
             if let Some(details) = payload.get("details").and_then(Value::as_array) {
                 let details: Vec<Value> = details

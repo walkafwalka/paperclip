@@ -717,6 +717,24 @@ fn maps_provider_notices_and_errors_with_stable_fields() {
     assert_eq!(notice[0].event_type, "provider.notice.recorded");
     assert_eq!(notice[0].payload["severity"], "warning");
     assert_eq!(notice[0].payload["category"], "rate-limit");
+    assert_eq!(notice[0].payload["userActionable"], false);
+
+    let startup = normalize(
+        AcpxRuntimeEventKind::ProviderNotice,
+        json!({
+            "type":"provider_notice",
+            "severity":"warning",
+            "category":"mcp_server_startup_failed",
+            "summary":"desktop MCP server failed to start: the server refused the configured credential (HTTP 401)",
+            "details":[
+                {"name":"server","value":"desktop"},
+                {"name":"reason","value":"the server refused the configured credential (HTTP 401)"}
+            ]
+        }),
+    );
+    assert_eq!(startup[0].payload["category"], "mcp_server_startup_failed");
+    assert_eq!(startup[0].payload["userActionable"], true);
+    assert_eq!(startup[0].payload["details"][0]["value"], "desktop");
 
     let error = normalize(
         AcpxRuntimeEventKind::Error,

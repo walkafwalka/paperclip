@@ -25,6 +25,7 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { directHttpMcpTarget, startDirectHttpMcpRelay, withoutDirectHttpMcpEnvironment, type DirectHttpMcpCallStart, type DirectHttpMcpRefusal, type DirectHttpMcpRelay } from "../direct-http-mcp.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -311,6 +312,8 @@ export interface OpenAcpxRuntimeHostOptions {
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
   managedCredentialSourcePath?: string;
+  onDirectMcpCallStart?: DirectHttpMcpCallStart;
+  onDirectMcpRefused?: (refusal: DirectHttpMcpRefusal) => void;
   expectedIdentity?: AcpxExpectedSessionIdentity;
   /** Revalidate a pinned recovery workspace through provider admission. */
   assertWorkspaceHeld?: () => void;
@@ -416,6 +419,8 @@ export class AcpxRuntimeHost {
         options = { ...options, environment: { ...options.environment, PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: content.toString("utf8") } };
       } finally { content.fill(0); }
     }
+    const directHttpMcp = options.agent === "claude" && !options.providerPolicy?.readOnly ? directHttpMcpTarget(options.environment ?? {}) : null;
+    options = { ...options, environment: withoutDirectHttpMcpEnvironment(options.environment) };
     const preconfigured = usesPreconfiguredHome(options.environment);
     const preparedHome = preparedHarnessHome(options.environment, options.agent);
     if (preconfigured && options.permissionMode !== "approve-all") {
@@ -769,6 +774,18 @@ export class AcpxRuntimeHost {
               dependencies.reportRetainedCleanupFailure(failure),
           })
         : null;
+      let directHttpMcpRelay: DirectHttpMcpRelay | null = null;
+      if (directHttpMcp && !preconfigured && toolBridge) {
+        if (extraStdioMcpServers.some(server => server.name === directHttpMcp.name)) {
+          throw new Error("direct HTTP MCP binding is invalid: name");
+        }
+        const bridge: RunnerToolBridge = toolBridge;
+        const relay = directHttpMcpRelay = await startDirectHttpMcpRelay(directHttpMcp, options.onDirectMcpCallStart, options.onDirectMcpRefused);
+        toolBridge = Object.freeze(Object.create(bridge, {
+          close: { value: async () => { await relay.close().catch(() => undefined); return bridge.close(); } },
+        }) as RunnerToolBridge);
+      }
+      const extraHttpMcpServers = directHttpMcpRelay ? [directHttpMcpRelay.binding] : [];
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
@@ -817,6 +834,7 @@ export class AcpxRuntimeHost {
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             mcpServers: [
               ...extraStdioMcpServers,
+              ...extraHttpMcpServers,
               ...(toolBridge ? [{ name: preconfigured ? `paperclip_runner_${binding.profileSessionKey.slice(-16)}` : "paperclip", url: toolBridge.url,
                 bearerToken: toolBridge.secret, runnerOwned: true }] : []),
             ],

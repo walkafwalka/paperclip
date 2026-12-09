@@ -86,6 +86,7 @@ import {
 } from "../drivers/acpx/sidecar-protocol.js";
 import { GENERATED_ACPX_SIDECAR_OPEN_PARAMS, GENERATED_ACPX_SIDECAR_PROVIDER_POLICY_FIELDS, readGeneratedAcpxBackgroundTasks, type GeneratedAcpxBackgroundTasks } from "../drivers/acpx/generated-sidecar-contract.js";
 import { safeAcpxLocations } from "./acpx-sidecar-locations.js";
+import { createDirectMcpNotices } from "./acpx-sidecar-direct-mcp.js";
 import { createCopilotToolEvidence, type CopilotToolEvidence } from "../drivers/acpx/copilot-tool-evidence.js";
 import { createCursorToolEvidence, type CursorToolEvidence } from "../drivers/acpx/cursor-tool-evidence.js";
 import {
@@ -191,6 +192,11 @@ let openParams: AcpxSidecarOpenParams | null = null;
 let claudeCompactionCount = 0;
 let runId: string | null = null;
 let turnId: string | null = null;
+const directMcpNotices = createDirectMcpNotices({
+  turnId: () => turnId,
+  notice: (payload, noticeTurnId) => { emit("runtime.event", payload, noticeTurnId); },
+  diagnostic: (code, message) => diagnostic(code, message),
+});
 let turnStartedInProcess = false;
 /**
  * A restored session runs in a new provider process whose MCP request ids
@@ -383,6 +389,8 @@ async function dispatch(
         } : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId),
         expectedIdentity: params.expectedIdentity,
         managedCredentialSourcePath: acpxCredentialFileSourcePath(process.env),
+        onDirectMcpCallStart: directMcpNotices.onCallStart,
+        onDirectMcpRefused: directMcpNotices.onRefused,
         assignedMcpTransport: "prp",
         semanticTools: {
           tools: params.tools,
@@ -520,6 +528,7 @@ async function dispatch(
       toolUseAdmission?.endTurn(currentTurnId);
       throw error;
     }
+    directMcpNotices.reportRefusal();
     void pumpTurn(currentTurnId, runtimeTurn, activeHost, usageBefore, extensions.drain, activity, toolEvidence, sessionFailure);
     // Warm sessions may defer initialize until their first prompt. Publish only
     // the capabilities of that live initialized connection, never old disk state.
@@ -973,6 +982,7 @@ async function adoptProviderCycle(activeHost: AcpxRuntimeHost, cycles: AcpxProvi
   providerTurnArmed = false;
   turnId = currentTurnId;
   providerTurnId = currentTurnId;
+  directMcpNotices.reportRefusal();
   toolUseAdmission?.beginTurn(currentTurnId);
   const adopted = cycles.adopt({
     onPermissionRequest: (request, context) => waitForPermission(currentTurnId, "claude", request, context),
